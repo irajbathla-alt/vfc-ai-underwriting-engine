@@ -1,11 +1,24 @@
 const VFC_POWER_CONFIG = {
-  MODEL_VERSION: 'VFC-HYBRID-FINAL-2.0',
+  MODEL_VERSION: 'VFC-HYBRID-LEARNING-3.0',
   MAX_SIMILAR_CASES: 12,
   HISTORICAL_WEIGHT: 0.58,
   FUNDAMENTAL_WEIGHT: 0.32,
   AI_WEIGHT: 0.10,
   MIN_AMOUNT: 5000,
-  ROUNDING: 500
+  ROUNDING: 500,
+
+  // Supervised lender-learning layer. No OpenAI call is used to fit or score this model.
+  LEARNING_VERSION: 'VFC-SUPERVISED-LR-1.0',
+  LEARNING_MIN_CASES: 6,
+  LEARNING_MIN_CLASS_CASES: 2,
+  LEARNING_ITERATIONS: 700,
+  LEARNING_RATE: 0.045,
+  LEARNING_L2: 0.08,
+  LEARNING_MAX_BLEND: 0.70,
+  AMOUNT_MIN_APPROVALS: 5,
+  AMOUNT_ITERATIONS: 550,
+  AMOUNT_RATE: 0.025,
+  AMOUNT_L2: 0.10
 };
 
 function generatePowerAssessmentSafe(companyOrRequest, requestedPeriod) {
@@ -91,7 +104,9 @@ function generatePowerAssessment(companyName, period) {
       result.similarApprovals,result.similarDeclines,result.observedApprovalRate,
       result.lowApprovedAmount,result.highApprovedAmount,result.medianApprovedAmount,
       capacity.recommendedAmount,capacity.stretchAmount,capacity.confidenceScore,
-      result.reasoning,cleanCell_(result.conditions),cleanCell_(result.risks),new Date()
+      result.reasoning,cleanCell_(result.conditions),cleanCell_(result.risks),new Date(),
+      result.learnedApprovalProbability,result.learnedModelWeight,result.learnedApprovedAmount,
+      result.learningVersion,result.learningSamples,result.learningAuc,result.learningBrierScore,result.learningStatus
     ]);
   });
 
@@ -126,7 +141,14 @@ function ensurePowerEngineSheets_() {
     'Observed Score','Fundamental Score','AI Risk Score','Observed Fit','Confidence',
     'Historical Cases','Similar Cases','Similar Approvals','Similar Declines','Observed Approval Rate',
     'Low Approved Amount','High Approved Amount','Median Approved Amount','Recommended Exact Amount',
-    'Stretch Amount','Amount Confidence','Reasoning','Conditions','Risks','Created At'
+    'Stretch Amount','Amount Confidence','Reasoning','Conditions','Risks','Created At',
+    'Learned Approval Probability','Learned Model Weight','Learned Approved Amount',
+    'Learning Version','Learning Samples','Learning AUC','Learning Brier Score','Learning Status'
+  ]);
+  ensureSheetSchema_('Learned Models', [
+    'Model ID','Learning Version','Lender Name','Status','Dataset Fingerprint',
+    'Sample Count','Approval Count','Decline Count','Training Accuracy','Brier Score','AUC',
+    'Amount Samples','Amount RMSE','Model JSON','Trained At'
   ]);
   ensureSheetSchema_('Risk Scorecards', [
     'Assessment ID','Company Name','Period','Fundamental Score','Risk Grade','Cash Flow Score',
@@ -235,18 +257,45 @@ function scorePowerLender_(lenderName, current, outcomes, fundamental, aiReview)
   const sampleFactor = clamp_(records.length/15,0.25,1);
   const observedRaw = approvalRate*72 + avgSimilarity*28;
   const observedScore = Math.round(50 + (observedRaw-50)*sampleFactor);
+
+  // A lender-specific supervised model is trained from saved real outcomes.
+  // It learns coefficients from data; the fixed similarity score remains as a small-data anchor.
+  const learnedModel = vfcMlGetOrTrainModel_(lenderName,outcomes);
+  const learned = vfcMlPredict_(learnedModel,current);
+  const learnedWeight = learned.available ? learned.blendWeight : 0;
+  const learnedProbability = learned.available ? learned.approvalProbability : null;
+  const evidenceScore = learned.available
+    ? observedScore*(1-learnedWeight) + learnedProbability*100*learnedWeight
+    : observedScore;
+
   const aiScore = clamp_(toNumber_(aiReview.risk_score||fundamental.score),0,100);
-  let composite = observedScore*VFC_POWER_CONFIG.HISTORICAL_WEIGHT + fundamental.score*VFC_POWER_CONFIG.FUNDAMENTAL_WEIGHT + aiScore*VFC_POWER_CONFIG.AI_WEIGHT;
+  let composite = evidenceScore*VFC_POWER_CONFIG.HISTORICAL_WEIGHT + fundamental.score*VFC_POWER_CONFIG.FUNDAMENTAL_WEIGHT + aiScore*VFC_POWER_CONFIG.AI_WEIGHT;
   composite = Math.round(50 + (composite-50)*(fundamental.dataQualityScore/100));
+
   const amounts = approvals.map(function(r){return r.approvedAmount;}).filter(function(n){return n>0;}).sort(function(a,b){return a-b;});
   const fit = records.length<3 ? 'Insufficient history' : composite>=78 ? 'Strong fit' : composite>=65 ? 'Good fit' : composite>=52 ? 'Caution' : 'Weak fit';
   const confidence = records.length>=15&&similar.length>=9&&fundamental.dataQualityScore>=80 ? 'High' : records.length>=6&&similar.length>=4&&fundamental.dataQualityScore>=65 ? 'Moderate' : 'Low';
+
+  const learnedAmount = learned.available && learned.approvedAmount>0 ? learned.approvedAmount : '';
+  const reasonParts=[];
+  if(similar.length) reasonParts.push(approvals.length+' of '+similar.length+' closest VFC cases were approved or conditional.');
+  else reasonParts.push('No comparable historical cases were available.');
+  if(learned.available) reasonParts.push('Supervised lender model predicts '+Math.round(learnedProbability*100)+'% approval probability from '+learnedModel.sampleCount+' labelled outcomes.');
+
   return {
     lenderName:lenderName,compositeScore:composite,observedScore:observedScore,aiRiskScore:aiScore,observedFit:fit,confidence:confidence,
     historicalCases:records.length,similarCases:similar.length,similarApprovals:approvals.length,similarDeclines:declines.length,
     observedApprovalRate:similar.length?Math.round(approvalRate*100)+'%':'N/A',
     lowApprovedAmount:amounts.length?amounts[0]:'',highApprovedAmount:amounts.length?amounts[amounts.length-1]:'',medianApprovedAmount:amounts.length?median_(amounts):'',
-    reasoning:similar.length?approvals.length+' of '+similar.length+' closest VFC cases were approved or conditional.':'No comparable historical cases were available.',
+    learnedApprovalProbability:learned.available?Math.round(learnedProbability*100):'',
+    learnedModelWeight:learned.available?Math.round(learnedWeight*100)+'%':'',
+    learnedApprovedAmount:learnedAmount,
+    learningVersion:learnedModel&&learnedModel.learningVersion?learnedModel.learningVersion:VFC_POWER_CONFIG.LEARNING_VERSION,
+    learningSamples:learnedModel&&learnedModel.sampleCount?learnedModel.sampleCount:0,
+    learningAuc:learnedModel&&isFiniteNumber_(learnedModel.auc)?round2_(learnedModel.auc):'',
+    learningBrierScore:learnedModel&&isFiniteNumber_(learnedModel.brierScore)?round2_(learnedModel.brierScore):'',
+    learningStatus:learnedModel&&learnedModel.status?learnedModel.status:'NO_MODEL',
+    reasoning:reasonParts.join(' '),
     conditions:unique_((aiReview.recommended_conditions||[]).concat(fundamental.dataQualityScore<75?['Manually verify extracted figures.']:[])),
     risks:unique_(topTextReasons_(declines.map(function(r){return r.declineReason;})).concat(fundamental.risks).concat(aiReview.key_risks||[])).slice(0,8)
   };
@@ -254,7 +303,7 @@ function scorePowerLender_(lenderName, current, outcomes, fundamental, aiReview)
 
 function calculateExactLendingCapacity_(f, fundamental, aiReview, rankings) {
   const top = rankings[0] || {};
-  const approvedMedians = rankings.map(function(r){return toNumber_(r.medianApprovedAmount);}).filter(function(n){return n>0;});
+  const approvedMedians = rankings.map(function(r){return toNumber_(r.learnedApprovedAmount)||toNumber_(r.medianApprovedAmount);}).filter(function(n){return n>0;});
   const historicalAnchor = approvedMedians.length ? weightedHistoricalAnchor_(rankings) : 0;
 
   const revenueBase = f.averageMonthlyDeposits * 0.70;
@@ -320,7 +369,7 @@ function calculateExactLendingCapacity_(f, fundamental, aiReview, rankings) {
 function weightedHistoricalAnchor_(rankings) {
   let total=0, weight=0;
   rankings.forEach(function(r,index){
-    const amount=toNumber_(r.medianApprovedAmount);
+    const amount=toNumber_(r.learnedApprovedAmount)||toNumber_(r.medianApprovedAmount);
     if (!amount) return;
     const w=Math.max(0.15,(toNumber_(r.compositeScore)||50)/100)*(1/(index+1));
     total+=amount*w; weight+=w;
@@ -377,6 +426,257 @@ function buildPowerDecision_(features,fundamental,aiReview,rankings,capacity) {
     missing_information:aiReview.missing_information||[],
     recommended_conditions:aiReview.recommended_conditions||[]
   };
+}
+
+
+/* -------------------------------------------------------------------------- */
+/* VFC supervised lender-learning model                                        */
+/* -------------------------------------------------------------------------- */
+
+function retrainVfcLearningModels(targetLender) {
+  setupVFC();
+  ensurePowerEngineSheets_();
+  const requested = targetLender && typeof targetLender==='object' ? (targetLender.lenderName||targetLender.lender||'') : (targetLender||'');
+  const outcomes = collectHistoricalOutcomes_();
+  let lenders = unique_(outcomes.map(function(row){return String(row.lenderName||'').trim();}).filter(Boolean));
+  if (requested) lenders = lenders.filter(function(name){return sameText_(name,requested);});
+  const models=lenders.map(function(lender){return vfcMlTrainAndStore_(lender,outcomes);});
+  return {
+    ok:true,
+    learningVersion:VFC_POWER_CONFIG.LEARNING_VERSION,
+    lendersTrained:models.length,
+    models:models.map(function(m){return {
+      lenderName:m.lenderName,status:m.status,sampleCount:m.sampleCount,
+      approvalCount:m.approvalCount,declineCount:m.declineCount,
+      accuracy:m.trainingAccuracy,brierScore:m.brierScore,auc:m.auc,
+      amountSamples:m.amountSampleCount,amountRmse:m.amountRmse
+    };})
+  };
+}
+
+function getVfcLearningModelStatus() {
+  ensurePowerEngineSheets_();
+  const rows=getSheetObjects_('Learned Models');
+  return {
+    learningVersion:VFC_POWER_CONFIG.LEARNING_VERSION,
+    modelType:'Lender-specific regularized logistic regression + ridge amount regression',
+    openAIRequired:false,
+    outcomeDriven:true,
+    featureNames:vfcMlFeatureNames_(),
+    modelCount:rows.length,
+    models:rows.map(function(row){return {
+      lenderName:row.lenderName||'',status:row.status||'',sampleCount:toNumber_(row.sampleCount),
+      approvalCount:toNumber_(row.approvalCount),declineCount:toNumber_(row.declineCount),
+      accuracy:toNumber_(row.trainingAccuracy),brierScore:toNumber_(row.brierScore),auc:toNumber_(row.auc),
+      amountSamples:toNumber_(row.amountSamples),trainedAt:row.trainedAt||''
+    };})
+  };
+}
+
+function vfcMlGetOrTrainModel_(lenderName,outcomes) {
+  const rows=vfcMlBuildRows_(lenderName,outcomes);
+  const fingerprint=vfcMlFingerprint_(rows);
+  const stored=vfcMlReadStored_(lenderName);
+  if(stored && stored.learningVersion===VFC_POWER_CONFIG.LEARNING_VERSION && stored.datasetFingerprint===fingerprint) return stored;
+  return vfcMlTrainAndStore_(lenderName,outcomes,rows,fingerprint);
+}
+
+function vfcMlTrainAndStore_(lenderName,outcomes,preparedRows,preparedFingerprint) {
+  const rows=preparedRows||vfcMlBuildRows_(lenderName,outcomes);
+  const fingerprint=preparedFingerprint||vfcMlFingerprint_(rows);
+  const model=vfcMlTrainModel_(lenderName,rows,fingerprint);
+  vfcMlWriteStored_(model);
+  return model;
+}
+
+function vfcMlBuildRows_(lenderName,outcomes) {
+  return (outcomes||[]).filter(function(row){return sameText_(row.lenderName,lenderName);}).map(function(row){
+    const decision=normalizeDecision_(row.decision);
+    if(decision!=='Approved'&&decision!=='Conditional'&&decision!=='Declined') return null;
+    let features=null;
+    try{features=buildPowerFeatures_(row.companyName,row.period);}catch(e){features=null;}
+    if(!features||!features.statementCount||!toNumber_(features.averageMonthlyDeposits)) return null;
+    return {
+      companyName:String(row.companyName||''),
+      period:String(row.period||''),
+      lenderName:String(lenderName||''),
+      y:(decision==='Approved'||decision==='Conditional')?1:0,
+      approvedAmount:Math.max(0,toNumber_(row.approvedAmount)),
+      x:vfcMlRawVector_(features)
+    };
+  }).filter(Boolean);
+}
+
+function vfcMlFeatureNames_() {
+  return [
+    'log_average_monthly_deposits',
+    'deposit_withdrawal_ratio',
+    'log_nsf_per_month',
+    'negative_balance_flag',
+    'mca_payment_flag',
+    'deposit_volatility',
+    'deposit_trend',
+    'months_covered',
+    'average_closing_balance_ratio',
+    'overdraft_flag',
+    'returned_payment_flag',
+    'suspected_stacking'
+  ];
+}
+
+function vfcMlRawVector_(f) {
+  const deposits=Math.max(0,toNumber_(f.averageMonthlyDeposits));
+  const close=toNumber_(f.averageClosingBalance);
+  return [
+    Math.log(1+deposits),
+    clamp_(toNumber_(f.depositWithdrawalRatio),0,3),
+    Math.log(1+Math.max(0,toNumber_(f.nsfPerMonth))),
+    f.negativeBalanceFlag?1:0,
+    f.mcaPaymentFlag?1:0,
+    clamp_(toNumber_(f.depositVolatility),0,3),
+    clamp_(toNumber_(f.depositTrend),-2,2),
+    clamp_(toNumber_(f.monthsCovered),0,12),
+    deposits?clamp_(close/deposits,-1,2):0,
+    f.overdraftFlag?1:0,
+    f.returnedPaymentFlag?1:0,
+    f.suspectedStacking?1:0
+  ];
+}
+
+function vfcMlTrainModel_(lenderName,rows,fingerprint) {
+  const positives=rows.filter(function(r){return r.y===1;}).length;
+  const negatives=rows.length-positives;
+  const base={
+    learningVersion:VFC_POWER_CONFIG.LEARNING_VERSION,lenderName:lenderName,
+    datasetFingerprint:fingerprint,sampleCount:rows.length,approvalCount:positives,declineCount:negatives,
+    featureNames:vfcMlFeatureNames_(),status:'INSUFFICIENT_HISTORY',trainedAt:new Date().toISOString(),
+    trainingAccuracy:null,brierScore:null,auc:null,amountSampleCount:0,amountRmse:null
+  };
+  if(rows.length<VFC_POWER_CONFIG.LEARNING_MIN_CASES || positives<VFC_POWER_CONFIG.LEARNING_MIN_CLASS_CASES || negatives<VFC_POWER_CONFIG.LEARNING_MIN_CLASS_CASES) return base;
+
+  const stats=vfcMlStats_(rows.map(function(r){return r.x;}));
+  const z=rows.map(function(r){return vfcMlStandardize_(r.x,stats);});
+  const y=rows.map(function(r){return r.y;});
+  const fit=vfcMlFitLogistic_(z,y);
+  const probabilities=z.map(function(x){return vfcMlSigmoid_(fit.intercept+vfcMlDot_(fit.coefficients,x));});
+  const accuracy=probabilities.filter(function(p,i){return (p>=0.5?1:0)===y[i];}).length/y.length;
+  const brier=average_(probabilities.map(function(p,i){return Math.pow(p-y[i],2);}));
+  const auc=vfcMlAuc_(probabilities,y);
+  const amount=vfcMlFitAmount_(rows,stats);
+
+  return Object.assign(base,{
+    status:'TRAINED',means:stats.means,stds:stats.stds,
+    coefficients:fit.coefficients,intercept:fit.intercept,
+    trainingAccuracy:round2_(accuracy),brierScore:round2_(brier),auc:round2_(auc),
+    amountSampleCount:amount.sampleCount,amountRmse:amount.rmse,
+    amountCoefficients:amount.coefficients,amountIntercept:amount.intercept,
+    amountMin:amount.minAmount,amountMax:amount.maxAmount
+  });
+}
+
+function vfcMlFitLogistic_(x,y) {
+  const d=x[0].length,n=x.length;
+  let w=new Array(d).fill(0),b=0;
+  const positives=y.filter(function(v){return v===1;}).length,negatives=n-positives;
+  const posWeight=positives?n/(2*positives):1,negWeight=negatives?n/(2*negatives):1;
+  for(let iter=0;iter<VFC_POWER_CONFIG.LEARNING_ITERATIONS;iter++){
+    const gw=new Array(d).fill(0);let gb=0;
+    for(let i=0;i<n;i++){
+      const p=vfcMlSigmoid_(b+vfcMlDot_(w,x[i])),cw=y[i]===1?posWeight:negWeight,err=(p-y[i])*cw;
+      gb+=err;for(let j=0;j<d;j++)gw[j]+=err*x[i][j];
+    }
+    const rate=VFC_POWER_CONFIG.LEARNING_RATE/(1+iter/500);
+    b-=rate*(gb/n);
+    for(let j=0;j<d;j++)w[j]-=rate*((gw[j]/n)+VFC_POWER_CONFIG.LEARNING_L2*w[j]);
+  }
+  return{coefficients:w,intercept:b};
+}
+
+function vfcMlFitAmount_(rows,stats) {
+  const approved=rows.filter(function(r){return r.y===1&&r.approvedAmount>0;});
+  if(approved.length<VFC_POWER_CONFIG.AMOUNT_MIN_APPROVALS)return{sampleCount:approved.length,rmse:null,coefficients:null,intercept:null,minAmount:0,maxAmount:0};
+  const x=approved.map(function(r){return vfcMlStandardize_(r.x,stats);});
+  const y=approved.map(function(r){return Math.log(1+r.approvedAmount);});
+  const d=x[0].length,n=x.length;let w=new Array(d).fill(0),b=average_(y);
+  for(let iter=0;iter<VFC_POWER_CONFIG.AMOUNT_ITERATIONS;iter++){
+    const gw=new Array(d).fill(0);let gb=0;
+    for(let i=0;i<n;i++){
+      const pred=b+vfcMlDot_(w,x[i]),err=pred-y[i];gb+=err;
+      for(let j=0;j<d;j++)gw[j]+=err*x[i][j];
+    }
+    const rate=VFC_POWER_CONFIG.AMOUNT_RATE/(1+iter/400);
+    b-=rate*(gb/n);
+    for(let j=0;j<d;j++)w[j]-=rate*((gw[j]/n)+VFC_POWER_CONFIG.AMOUNT_L2*w[j]);
+  }
+  const errors=x.map(function(row,i){return Math.pow((b+vfcMlDot_(w,row))-y[i],2);});
+  const amounts=approved.map(function(r){return r.approvedAmount;});
+  return{
+    sampleCount:n,rmse:round2_(Math.sqrt(average_(errors))),
+    coefficients:w,intercept:b,
+    minAmount:Math.min.apply(null,amounts),maxAmount:Math.max.apply(null,amounts)
+  };
+}
+
+function vfcMlPredict_(model,features) {
+  if(!model||model.status!=='TRAINED'||!Array.isArray(model.coefficients)||!Array.isArray(model.means)||!Array.isArray(model.stds))return{available:false,approvalProbability:null,blendWeight:0,approvedAmount:0};
+  const x=vfcMlStandardize_(vfcMlRawVector_(features),{means:model.means,stds:model.stds});
+  const probability=vfcMlSigmoid_(toNumber_(model.intercept)+vfcMlDot_(model.coefficients,x));
+  const sampleStrength=clamp_((model.sampleCount-VFC_POWER_CONFIG.LEARNING_MIN_CASES)/24,0,1);
+  const aucQuality=clamp_((toNumber_(model.auc)-0.50)/0.30,0,1);
+  const blend=clamp_((0.20+sampleStrength*0.50)*(0.65+aucQuality*0.35),0.12,VFC_POWER_CONFIG.LEARNING_MAX_BLEND);
+  let amount=0;
+  if(Array.isArray(model.amountCoefficients)&&isFiniteNumber_(model.amountIntercept)&&model.amountSampleCount>=VFC_POWER_CONFIG.AMOUNT_MIN_APPROVALS){
+    amount=Math.max(0,Math.exp(model.amountIntercept+vfcMlDot_(model.amountCoefficients,x))-1);
+    if(model.amountMin>0)amount=Math.max(model.amountMin*0.60,amount);
+    if(model.amountMax>0)amount=Math.min(model.amountMax*1.40,amount);
+    amount=roundToNearest_(amount,VFC_POWER_CONFIG.ROUNDING);
+  }
+  return{available:true,approvalProbability:probability,blendWeight:blend,approvedAmount:amount};
+}
+
+function vfcMlStats_(matrix) {
+  const d=matrix[0].length,means=[],stds=[];
+  for(let j=0;j<d;j++){
+    const values=matrix.map(function(row){return toNumber_(row[j]);}),mean=average_(values);
+    const variance=average_(values.map(function(v){return Math.pow(v-mean,2);}));
+    means.push(mean);stds.push(Math.sqrt(variance)>1e-8?Math.sqrt(variance):1);
+  }
+  return{means:means,stds:stds};
+}
+function vfcMlStandardize_(row,stats){return row.map(function(v,i){return (toNumber_(v)-toNumber_(stats.means[i]))/(toNumber_(stats.stds[i])||1);});}
+function vfcMlSigmoid_(z){z=clamp_(toNumber_(z),-35,35);return 1/(1+Math.exp(-z));}
+function vfcMlDot_(a,b){let total=0;for(let i=0;i<Math.min(a.length,b.length);i++)total+=toNumber_(a[i])*toNumber_(b[i]);return total;}
+function vfcMlAuc_(scores,y){
+  const pos=[],neg=[];scores.forEach(function(score,i){(y[i]===1?pos:neg).push(score);});
+  if(!pos.length||!neg.length)return 0.5;
+  let wins=0,total=0;pos.forEach(function(p){neg.forEach(function(n){total++;if(p>n)wins+=1;else if(p===n)wins+=0.5;});});
+  return total?wins/total:0.5;
+}
+function vfcMlFingerprint_(rows){
+  const payload=rows.map(function(r){return[r.companyName,r.period,r.y,r.approvedAmount].concat(r.x.map(function(v){return Math.round(toNumber_(v)*10000)/10000;}));});
+  const bytes=Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,JSON.stringify(payload),Utilities.Charset.UTF_8);
+  return bytes.map(function(b){const n=(b+256)%256;return('0'+n.toString(16)).slice(-2);}).join('').slice(0,40);
+}
+function vfcMlReadStored_(lenderName){
+  ensurePowerEngineSheets_();
+  const rows=getSheetObjects_('Learned Models').filter(function(row){return sameText_(row.lenderName,lenderName);});
+  if(!rows.length)return null;
+  const row=rows[rows.length-1],raw=String(row.modelJson||'');
+  if(!raw)return null;
+  try{return JSON.parse(raw);}catch(e){return null;}
+}
+function vfcMlWriteStored_(model){
+  ensurePowerEngineSheets_();
+  const sheet=SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Learned Models'),values=sheet.getDataRange().getValues();
+  let rowNumber=0,modelId=Utilities.getUuid();
+  for(let i=1;i<values.length;i++){if(sameText_(values[i][2],model.lenderName)){rowNumber=i+1;modelId=values[i][0]||modelId;break;}}
+  const row=[
+    modelId,model.learningVersion,model.lenderName,model.status,model.datasetFingerprint,
+    model.sampleCount,model.approvalCount,model.declineCount,
+    model.trainingAccuracy===null?'':model.trainingAccuracy,model.brierScore===null?'':model.brierScore,model.auc===null?'':model.auc,
+    model.amountSampleCount||0,model.amountRmse===null?'':model.amountRmse,JSON.stringify(model),new Date()
+  ].map(cleanCell_);
+  if(rowNumber)sheet.getRange(rowNumber,1,1,row.length).setValues([row]);else sheet.appendRow(row);
 }
 
 function topTextReasons_(reasons) {
