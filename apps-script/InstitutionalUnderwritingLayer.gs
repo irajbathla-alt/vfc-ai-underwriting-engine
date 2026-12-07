@@ -1,5 +1,5 @@
 const VFC_SIMPLE_CONFIG = {
-  MODEL_VERSION: 'VFC-SIMPLE-HISTORICAL-8.3-OPERATING-CAPACITY',
+  MODEL_VERSION: 'VFC-SUPERVISED-PRODUCTION-9.0',
   MAX_COMPARABLE_CASES: 12,
   MAX_APPROVAL_CASES: 8,
   MIN_SIMILARITY: 0.40,
@@ -57,14 +57,19 @@ function generateInstitutionalAssessmentSafe(companyOrRequest, requestedPeriod) 
   const bankingAmount = simpleBankingAmount_(current, fundamental);
   const approvalRate = simpleApprovalRate_(closestCases);
   const risk = simpleRiskAdjustment_(current, fundamental);
+  const rankings = simpleBuildLenderRankings_(comparables, current, outcomes);
+  const learningOverlay = simpleLearningOverlay_(rankings);
+  const learnedHistoricalAmount = learningOverlay.learnedAmount > 0
+    ? historicalAmount * (1 - learningOverlay.amountBlendWeight) + learningOverlay.learnedAmount * learningOverlay.amountBlendWeight
+    : historicalAmount;
 
   let historicalWeight = 0;
   if (closestApprovals.length >= 5) historicalWeight = 0.85;
   else if (closestApprovals.length >= 3) historicalWeight = 0.78;
   else if (closestApprovals.length > 0) historicalWeight = 0.65;
 
-  let maximumLoanAmount = historicalAmount > 0
-    ? historicalAmount * historicalWeight + bankingAmount * (1 - historicalWeight)
+  let maximumLoanAmount = learnedHistoricalAmount > 0
+    ? learnedHistoricalAmount * historicalWeight + bankingAmount * (1 - historicalWeight)
     : bankingAmount * 0.75;
 
   let approvalAdjustment = 1;
@@ -75,15 +80,16 @@ function generateInstitutionalAssessmentSafe(companyOrRequest, requestedPeriod) 
   }
 
   maximumLoanAmount *= approvalAdjustment;
+  maximumLoanAmount *= learningOverlay.approvalFactor;
   maximumLoanAmount *= risk.factor;
 
   if (
-    historicalAmount > 0 &&
+    learnedHistoricalAmount > 0 &&
     closestApprovals.length >= 3 &&
     approvalRate >= 0.50 &&
     risk.factor >= 0.95
   ) {
-    maximumLoanAmount = Math.max(maximumLoanAmount, historicalAmount * 0.90);
+    maximumLoanAmount = Math.max(maximumLoanAmount, learnedHistoricalAmount * 0.90);
   }
 
   const score = toNumber_(fundamental.score);
@@ -113,7 +119,6 @@ function generateInstitutionalAssessmentSafe(companyOrRequest, requestedPeriod) 
     current
   );
   const confidence = simpleConfidenceLabel_(confidenceScore);
-  const rankings = simpleBuildLenderRankings_(comparables);
   const assessmentId = Utilities.getUuid();
 
   const closestHistoricalApprovals = closestApprovals.slice(0, 5).map(function(row) {
@@ -131,7 +136,12 @@ function generateInstitutionalAssessmentSafe(companyOrRequest, requestedPeriod) 
     'Closest training cases reviewed: ' + closestCases.length,
     'Closest approved or conditional cases used: ' + closestApprovals.length,
     'Historical comparable amount: ' + roundToNearest_(historicalAmount, VFC_SIMPLE_CONFIG.ROUNDING),
+    'Learned historical amount: ' + roundToNearest_(learnedHistoricalAmount, VFC_SIMPLE_CONFIG.ROUNDING),
     'Current banking amount: ' + roundToNearest_(bankingAmount, VFC_SIMPLE_CONFIG.ROUNDING),
+    'Supervised learning models active: ' + learningOverlay.activeModels,
+    learningOverlay.topProbability===null
+      ? 'Supervised approval probability: insufficient lender history'
+      : 'Top learned lender approval probability: ' + Math.round(learningOverlay.topProbability * 100) + '%',
     'Observed approval rate among closest cases: ' + Math.round(approvalRate * 100) + '%',
     'Current banking-risk factor: ' + Math.round(risk.factor * 100) + '%',
     'Validated months reviewed: ' + toNumber_(current.monthsCovered),
@@ -156,7 +166,7 @@ function generateInstitutionalAssessmentSafe(companyOrRequest, requestedPeriod) 
     stretchAmount: maximumLoanAmount,
     confidence: confidence,
     confidenceScore: confidenceScore,
-    historicalAnchor: roundToNearest_(historicalAmount, VFC_SIMPLE_CONFIG.ROUNDING),
+    historicalAnchor: roundToNearest_(learnedHistoricalAmount, VFC_SIMPLE_CONFIG.ROUNDING),
     cashFlowCapacity: roundToNearest_(bankingAmount, VFC_SIMPLE_CONFIG.ROUNDING),
     revenueCapacity: roundToNearest_(marketCap, VFC_SIMPLE_CONFIG.ROUNDING),
     calculationNotes: calculationNotes
@@ -210,7 +220,12 @@ function generateInstitutionalAssessmentSafe(companyOrRequest, requestedPeriod) 
       inputQualityWarnings: inputWarnings,
       debtSignalRefreshStatus: debtSignalRefresh || {},
       historicalExpectedAmount: roundToNearest_(historicalAmount, VFC_SIMPLE_CONFIG.ROUNDING),
+      learnedHistoricalAmount: roundToNearest_(learnedHistoricalAmount, VFC_SIMPLE_CONFIG.ROUNDING),
       currentBankingAmount: roundToNearest_(bankingAmount, VFC_SIMPLE_CONFIG.ROUNDING),
+      supervisedLearningActive: learningOverlay.active,
+      supervisedModelsActive: learningOverlay.activeModels,
+      topLearnedApprovalProbability: learningOverlay.topProbability===null?'':Math.round(learningOverlay.topProbability*100),
+      learningVersion: typeof VFC_POWER_CONFIG!=='undefined'?VFC_POWER_CONFIG.LEARNING_VERSION:'',
       comparableCases: closestCases.length,
       comparableApprovals: closestApprovals.length,
       observedApprovalRate: Math.round(approvalRate * 100),
@@ -408,6 +423,8 @@ function runInstitutionalUnderwritingSelfTests() {
   test('Banking amount subtracts confirmed debt before score multiple',function(){const f={averageMonthlyDeposits:100000,estimatedOperatingMonthlyDeposits:60000,existingMonthlyDebtService:10000};close(simpleBankingAmount_(f,{score:70}),45000,.001,'banking amount');return'$45000';});
   test('Legacy cases without operating facts fall back to gross deposits',function(){const f={averageMonthlyDeposits:100000,existingMonthlyDebtService:10000};close(simpleOperatingDeposits_(f),100000,.001,'legacy operating');close(simpleNetCapacityDeposits_(f),90000,.001,'legacy net');return'$90000';});
   test('Debt burden applies a deterministic operating-cash adjustment',function(){const r=simpleRiskAdjustment_({averageMonthlyDeposits:100000,estimatedOperatingMonthlyDeposits:60000,existingMonthlyDebtService:10000},{dataQualityScore:100});close(r.factor,.95,.0001,'risk factor');return'95%';});
+  test('Supervised learner separates synthetic approvals from declines',function(){if(typeof vfcMlFitLogistic_!=='function')throw new Error('learning function missing');const fit=vfcMlFitLogistic_([[-2],[-1.2],[1.2],[2]], [0,0,1,1]);const low=vfcMlSigmoid_(fit.intercept+vfcMlDot_(fit.coefficients,[-1.5])),high=vfcMlSigmoid_(fit.intercept+vfcMlDot_(fit.coefficients,[1.5]));if(!(high>low&&high>.5&&low<.5))throw new Error('learner did not separate classes');return Math.round(low*100)+'% -> '+Math.round(high*100)+'%';});
+  test('Learning overlay stays neutral without trained models',function(){const r=simpleLearningOverlay_([]);close(r.approvalFactor,1,.0001,'neutral factor');close(r.amountBlendWeight,0,.0001,'neutral amount weight');return'neutral';});
   const failed=results.filter(function(x){return!x.pass;});
   return{ok:failed.length===0,modelVersion:VFC_SIMPLE_CONFIG.MODEL_VERSION,total:results.length,passed:results.length-failed.length,failed:failed.length,results:results};
 }
@@ -427,13 +444,13 @@ function simpleConfidenceScore_(approvals, cases, fundamental, features) {
   ), 0, 100);
 }
 
-function simpleBuildLenderRankings_(comparables) {
-  const lenderNames = unique_((comparables || []).map(function(row) {
+function simpleBuildLenderRankings_(comparables, current, outcomes) {
+  const lenderNames = unique_((outcomes || comparables || []).map(function(row) {
     return row.lenderName;
   }).filter(Boolean));
 
   return lenderNames.map(function(lenderName) {
-    const rows = comparables.filter(function(row) {
+    const rows = (comparables || []).filter(function(row) {
       return sameText_(row.lenderName, lenderName);
     }).slice(0, VFC_SIMPLE_CONFIG.MAX_COMPARABLE_CASES);
 
@@ -447,7 +464,22 @@ function simpleBuildLenderRankings_(comparables) {
     const averageSimilarity = rows.length
       ? rows.reduce(function(sum, row) { return sum + row.similarity; }, 0) / rows.length
       : 0;
-    const score = Math.round(averageSimilarity * 60 + approvalRate * 40);
+    const observedScore = rows.length ? Math.round(averageSimilarity * 60 + approvalRate * 40) : 50;
+
+    let learnedModel=null,learned={available:false,approvalProbability:null,blendWeight:0,approvedAmount:0};
+    try {
+      if(typeof vfcMlGetOrTrainModel_==='function' && typeof vfcMlPredict_==='function'){
+        learnedModel=vfcMlGetOrTrainModel_(lenderName,outcomes||[]);
+        learned=vfcMlPredict_(learnedModel,current||{});
+      }
+    } catch(e) {
+      learnedModel=null;
+      learned={available:false,approvalProbability:null,blendWeight:0,approvedAmount:0};
+    }
+
+    const score = learned.available
+      ? Math.round(observedScore*(1-learned.blendWeight) + learned.approvalProbability*100*learned.blendWeight)
+      : observedScore;
     const amounts = approvals.map(function(row) {
       return row.approvedAmount;
     }).sort(function(a, b) { return a - b; });
@@ -455,9 +487,10 @@ function simpleBuildLenderRankings_(comparables) {
     return {
       lenderName: lenderName,
       compositeScore: score,
+      observedScore: observedScore,
       observedFit: simpleFitLabel_(score, rows.length),
-      confidence: rows.length >= 6 && approvals.length >= 3 ? 'High' : rows.length >= 3 ? 'Moderate' : 'Low',
-      historicalCases: rows.length,
+      confidence: learned.available && learnedModel.sampleCount>=10 ? 'High' : rows.length >= 6 && approvals.length >= 3 ? 'High' : rows.length >= 3 ? 'Moderate' : 'Low',
+      historicalCases: learnedModel&&learnedModel.sampleCount?learnedModel.sampleCount:rows.length,
       similarCases: rows.length,
       similarApprovals: approvals.length,
       similarDeclines: declines.length,
@@ -465,13 +498,49 @@ function simpleBuildLenderRankings_(comparables) {
       lowApprovedAmount: amounts.length ? amounts[0] : '',
       medianApprovedAmount: amounts.length ? median_(amounts) : '',
       highApprovedAmount: amounts.length ? amounts[amounts.length - 1] : '',
-      reasoning: approvals.length + ' of ' + rows.length + ' closest training cases were approved or conditional.',
+      learnedApprovalProbability: learned.available ? Math.round(learned.approvalProbability*100) : '',
+      learnedModelWeight: learned.available ? Math.round(learned.blendWeight*100)+'%' : '',
+      learnedApprovedAmount: learned.available && learned.approvedAmount>0 ? learned.approvedAmount : '',
+      learningStatus: learnedModel&&learnedModel.status?learnedModel.status:'NO_MODEL',
+      learningVersion: learnedModel&&learnedModel.learningVersion?learnedModel.learningVersion:'',
+      learningSamples: learnedModel&&learnedModel.sampleCount?learnedModel.sampleCount:0,
+      reasoning: (approvals.length + ' of ' + rows.length + ' closest training cases were approved or conditional.') +
+        (learned.available ? ' Supervised model probability: '+Math.round(learned.approvalProbability*100)+'%.' : ''),
       risks: unique_(declines.map(function(row) { return row.declineReason; }).filter(Boolean)).slice(0, 4),
       conditions: []
     };
   }).sort(function(a, b) {
     return b.compositeScore - a.compositeScore;
   });
+}
+
+function simpleLearningOverlay_(rankings) {
+  const learned=(rankings||[]).filter(function(row){
+    return row.learningStatus==='TRAINED' && row.learnedApprovalProbability!=='' && row.learnedApprovalProbability!==null;
+  });
+  if(!learned.length)return{active:false,activeModels:0,topProbability:null,learnedAmount:0,amountBlendWeight:0,approvalFactor:1};
+  const top=learned.slice().sort(function(a,b){return toNumber_(b.learnedApprovalProbability)-toNumber_(a.learnedApprovalProbability);})[0];
+  const amounts=learned.filter(function(row){return toNumber_(row.learnedApprovedAmount)>0;});
+  let learnedAmount=0,totalWeight=0;
+  amounts.forEach(function(row,index){
+    const probability=clamp_(toNumber_(row.learnedApprovalProbability)/100,0,1);
+    const modelWeight=clamp_(parseFloat(String(row.learnedModelWeight||'0').replace('%',''))/100,0,1);
+    const weight=Math.max(0.05,probability*modelWeight)/(index+1);
+    learnedAmount+=toNumber_(row.learnedApprovedAmount)*weight;totalWeight+=weight;
+  });
+  learnedAmount=totalWeight?learnedAmount/totalWeight:0;
+  const topProbability=clamp_(toNumber_(top.learnedApprovalProbability)/100,0,1);
+  const sampleStrength=clamp_(toNumber_(top.learningSamples)/20,0,1);
+  const amountBlendWeight=learnedAmount>0?clamp_(0.10+sampleStrength*0.20,0.10,0.30):0;
+  let approvalFactor=1;
+  if(topProbability<0.30)approvalFactor=0.90;
+  else if(topProbability<0.45)approvalFactor=0.96;
+  else if(topProbability>0.75)approvalFactor=1.03;
+  return{
+    active:true,activeModels:learned.length,topProbability:topProbability,
+    learnedAmount:learnedAmount,amountBlendWeight:amountBlendWeight,
+    approvalFactor:approvalFactor
+  };
 }
 
 function simpleDecision_(value) {
@@ -507,7 +576,11 @@ function getProductionModelStatus() {
     activeLayers: 1,
     amountSource: 'Historical Training Data plus validated current banking checks',
     openAIChangesAmount: false,
-    patternLearningActive: false,
+    patternLearningActive: typeof vfcMlPredict_ === 'function',
+    supervisedLearningActive: typeof vfcMlPredict_ === 'function',
+    learningVersion: typeof VFC_POWER_CONFIG!=='undefined'?VFC_POWER_CONFIG.LEARNING_VERSION:'',
+    learningModelType: 'Lender-specific regularized logistic regression with ridge amount regression',
+    learningRequiresOpenAI: false,
     regressionFloorActive: false,
     termSizingActive: false,
     shadowModelActive: false,
