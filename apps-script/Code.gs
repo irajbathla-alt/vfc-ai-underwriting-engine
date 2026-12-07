@@ -64,7 +64,24 @@ function saveLenderDecision(payload) {
   appendRow_('Observed Lender Behaviour', [Utilities.getUuid(),lenderName,companyName,period,decision,approvedAmount,declineReason,payload.notes || 'Saved from VFC intake page.',new Date()]);
   appendRow_('Training Records', [Utilities.getUuid(),companyName,period,lenderName,decision,approvedAmount,declineReason,batch.combinedSummary || batch.combined_summary || '',batch.keyFindings || batch.key_findings || '',batch.risks || '',batch.missingInfo || batch.missing_info || '',new Date()]);
   upsertStructuredFeature_(companyName, period);
-  return {ok:true,message:'Historical lender outcome saved to the VFC training dataset.'};
+
+  // Close the learning loop immediately. Training is local Apps Script math and
+  // does not require an OpenAI API key. Failure to retrain never blocks saving
+  // the lender outcome; the next assessment will also refresh stale models.
+  let learningModel=null,learningWarning='';
+  try {
+    if (typeof retrainVfcLearningModels==='function' && lenderName) learningModel=retrainVfcLearningModels(lenderName);
+  } catch(e) {
+    learningWarning=String(e&&e.message||e);
+    console.warn('VFC learning retrain warning: '+learningWarning);
+  }
+
+  return {
+    ok:true,
+    message:'Historical lender outcome saved to the VFC training dataset and learning model refreshed.',
+    learningModel:learningModel,
+    learningWarning:learningWarning
+  };
 }
 
 function rebuildStructuredFeatures() {
