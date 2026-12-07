@@ -438,9 +438,7 @@ function uploadStatementBatchByBank(bankId,companyName,files){
 
 function vfcDeterministicStatementSeed_(profile,text,companyName,fileName){
   const source=String(text||''),
-        tagged=vfcParseTaggedStatementTransactions_(source,{}),
-        accountNumber=vfcExtractVisibleAccountNumber_(source),
-        hasActivity=/\b(?:Account Activity|Transaction details|Transactions|Credits\s+\d+|Debits\s+\d+)\b/i.test(source);
+        accountNumber=vfcExtractVisibleAccountNumber_(source);
   return{
     document_type:'BANK_STATEMENT',
     bank_name:profile&&profile.label?profile.label:'',
@@ -454,18 +452,20 @@ function vfcDeterministicStatementSeed_(profile,text,companyName,fileName){
     total_withdrawals:null,
     nsf_count:0,
     negative_balance_detected:false,
-    banking_transactions:tagged,
+    // Leave transactions empty here. vfcUnifiedBankStatementIntake_ first locks
+    // the printed statement dates/totals, then parses tagged rows with the correct year.
+    banking_transactions:[],
     summary:'Deterministic statement transcript intake.',
     risks:'',
-    missing_info:(!tagged.length&&hasActivity)?'Tagged transaction rows were not available in the transcript.':''
+    missing_info:''
   };
 }
 
 function vfcExtractVisibleAccountNumber_(text){
   const source=String(text||'').replace(/\u00a0/g,' '),
         patterns=[
-          /\bAccount\s*(?:Number|No\.?|#)\s*[:#-]?\s*([0-9][0-9\s-]{4,24})\b/i,
-          /\bBusiness\s+Account\s*#\s*([0-9][0-9\s-]{4,24})\b/i
+          /\bAccount\s*(?:Number|No\.?|#)\s*[:#-]?\s*([0-9][0-9 \t-]{4,24})\b/i,
+          /\bBusiness\s+Account\s*#\s*([0-9][0-9 \t-]{4,24})\b/i
         ];
   for(let i=0;i<patterns.length;i++){
     const m=source.match(patterns[i]);
@@ -509,15 +509,11 @@ function setupBankTrainingTabs(){const ss=SpreadsheetApp.getActiveSpreadsheet(),
 
 function runBankingStackSelfTests(){
   const router=[];function test(name,fn){try{router.push({name:name,pass:true,detail:String(fn()||'')});}catch(e){router.push({name:name,pass:false,detail:String(e&&e.message||e)});}}function equal(a,b,label){if(a!==b)throw new Error((label||'value')+' expected '+b+' but got '+a);}function close(a,b,t,label){if(Math.abs(Number(a||0)-Number(b||0))>(t==null?.02:t))throw new Error((label||'value')+' expected '+b+' but got '+a);}
-  test('Deterministic seed reads tagged ledger without an OpenAI JSON pass',function(){
-    const text=[
-      'Business Account Statement',
-      'DATE 13 May | DESCRIPTION Misc Payment ZOMI LIFE LTD-A | DEBIT | CREDIT 712.99 | BALANCE 6,848.71'
-    ].join('\n'),
-    seed=vfcDeterministicStatementSeed_({label:'RBC'},text,'Example Co','statement.pdf');
-    equal(seed.banking_transactions.length,1,'tagged row count');
-    equal(seed.banking_transactions[0].direction,'CREDIT','tagged direction');
-    return'local parser';
+  test('Deterministic seed defers transaction parsing until statement dates are locked',function(){
+    const text='DATE 13 May | DESCRIPTION Misc Payment ZOMI LIFE LTD-A | DEBIT | CREDIT 712.99 | BALANCE 6,848.71',
+          seed=vfcDeterministicStatementSeed_({label:'RBC'},text,'Example Co','statement.pdf');
+    equal(seed.banking_transactions.length,0,'seed transaction count');
+    return'deferred local parser';
   });
   test('Structured statement reader instructions remain neutral document extraction',function(){
     const p=vfcBuildBankStatementPrompt_({id:'TEST',label:'Test Bank',rulesVersion:'TEST-1'},'', 'Example Co','statement.pdf'),
