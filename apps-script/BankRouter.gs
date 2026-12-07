@@ -215,7 +215,10 @@ function vfcUnifiedBankStatementIntake_(bankId,summary,text,fileName){
   const id=String(bankId||'UNKNOWN').toUpperCase();
   let locked=vfcLockBankStatementFacts_(id,Object.assign({},summary||{}),text,fileName)||Object.assign({},summary||{});
   const extracted=Array.isArray(locked.banking_transactions)?locked.banking_transactions:[],
-        tagged=vfcParseTaggedStatementTransactions_(text,locked),
+        parsedTagged=vfcParseTaggedStatementTransactions_(text,locked),
+        tagged=(id==='RBC'&&typeof vfcRbcSelectTranscriptLedger_==='function')
+          ?vfcRbcSelectTranscriptLedger_(text,locked,parsedTagged)
+          :parsedTagged,
         used={},corrected=[],out=[];
   let verified=0,unresolved=0;
 
