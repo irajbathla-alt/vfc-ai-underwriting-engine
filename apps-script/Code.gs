@@ -259,7 +259,8 @@ function vfcThrottleDriveOcr_(){
 
 function vfcExtractPdfTextWithDriveOcr_(sourceFile,pdfBlob){
   let lastError=null;
-  for(let attempt=1;attempt<=Math.max(1,Number(VFC_CONFIG.OCR_RETRY_ATTEMPTS||2));attempt++){
+  const maxAttempts=Math.max(1,Number(VFC_CONFIG.OCR_RETRY_ATTEMPTS||2));
+  for(let attempt=1;attempt<=maxAttempts;attempt++){
     let convertedId='';
     try{
       vfcThrottleDriveOcr_();
@@ -270,18 +271,35 @@ function vfcExtractPdfTextWithDriveOcr_(sourceFile,pdfBlob){
       );
       convertedId=converted&&converted.id||'';
       if(!convertedId)throw new Error('Drive OCR did not create a converted document.');
-      const doc=DocumentApp.openById(convertedId),text=String(doc.getBody().getText()||'');
-      if(!text.trim())throw new Error('Drive OCR returned empty text.');
+
+      // Newly converted Google Docs can take a few seconds to become readable
+      // through DocumentApp even though Drive has already returned an ID.
+      let text='',openError=null;
+      for(let openAttempt=1;openAttempt<=5;openAttempt++){
+        try{
+          const doc=DocumentApp.openById(convertedId);
+          text=String(doc.getBody().getText()||'');
+          if(text.trim())break;
+          openError=new Error('Drive OCR returned empty text.');
+        }catch(e){
+          openError=e;
+        }
+        if(openAttempt<5)Utilities.sleep(1200*openAttempt);
+      }
+      if(!text.trim())throw(openError||new Error('Drive OCR returned empty text.'));
       return text;
     }catch(error){
       lastError=error;
       const message=String(error&&error.message||error),
             rateLimited=/user rate limit|rate limit|too many requests|quota.*ocr|ocr.*quota/i.test(message),
-            retryable=rateLimited||/backend error|internal error|service unavailable|temporar/i.test(message);
-      if(!retryable||attempt>=Math.max(1,Number(VFC_CONFIG.OCR_RETRY_ATTEMPTS||2)))break;
+            idPropagation=/no item with the given id|could not be found|not found|permission to access|access denied/i.test(message),
+            retryable=rateLimited||idPropagation||/backend error|internal error|service unavailable|temporar/i.test(message);
+      if(!retryable||attempt>=maxAttempts)break;
       const wait=rateLimited
         ?Math.min(30000,Math.max(10000,Number(VFC_CONFIG.OCR_RATE_LIMIT_BACKOFF_MS||20000)))
-        :Math.min(15000,Number(VFC_CONFIG.OCR_DELAY_MS||5000)*attempt);
+        :idPropagation
+          ?Math.min(12000,2500*attempt)
+          :Math.min(15000,Number(VFC_CONFIG.OCR_DELAY_MS||5000)*attempt);
       Utilities.sleep(wait);
     }finally{
       if(convertedId){try{DriveApp.getFileById(convertedId).setTrashed(true);}catch(e){}}
@@ -797,7 +815,29 @@ function ensureSheetSchema_(sheetName,headers){const ss=SpreadsheetApp.getActive
 function appendRow_(sheetName,row){const sheet=SpreadsheetApp.getActiveSpreadsheet().getSheetByName(sheetName);if(!sheet)throw new Error('Missing sheet: '+sheetName+'.');sheet.appendRow(row.map(cleanCell_));}
 function appendRows_(sheetName,rows){if(!rows||!rows.length)return;const sheet=SpreadsheetApp.getActiveSpreadsheet().getSheetByName(sheetName);if(!sheet)throw new Error('Missing sheet: '+sheetName+'.');const clean=rows.map(function(row){return row.map(cleanCell_);});sheet.getRange(sheet.getLastRow()+1,1,clean.length,clean[0].length).setValues(clean);}
 function cleanCell_(value){if(value===null||value===undefined)return'';if(Object.prototype.toString.call(value)==='[object Date]')return value;if(Array.isArray(value))return value.map(cleanCell_).filter(Boolean).join('\n');if(typeof value==='object')return Object.keys(value).map(function(key){return key+': '+cleanCell_(value[key]);}).join('\n');return String(value);}
-function getOrCreateCompany_(companyName){const sheet=SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Companies'),values=sheet.getDataRange().getValues();for(let i=1;i<values.length;i++)if(sameText_(values[i][1],companyName))return{companyId:values[i][0],companyName:values[i][1],folderId:values[i][2],folderLink:values[i][3]};const folder=getOrCreateSubFolder_(getOrCreateRootFolder_(),cleanFolderName_(companyName)),companyId=Utilities.getUuid();sheet.appendRow([companyId,companyName,folder.getId(),folder.getUrl(),new Date()]);return{companyId:companyId,companyName:companyName,folderId:folder.getId(),folderLink:folder.getUrl()};}
+function getOrCreateCompany_(companyName){
+  const sheet=SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Companies'),
+        values=sheet.getDataRange().getValues();
+  for(let i=1;i<values.length;i++){
+    if(!sameText_(values[i][1],companyName))continue;
+    const companyId=values[i][0]||Utilities.getUuid(),storedName=values[i][1]||companyName,storedFolderId=String(values[i][2]||'').trim();
+    if(storedFolderId){
+      try{
+        const existingFolder=DriveApp.getFolderById(storedFolderId);
+        existingFolder.getName(); // force an access check now, not later in BankRouter
+        return{companyId:companyId,companyName:storedName,folderId:existingFolder.getId(),folderLink:existingFolder.getUrl()};
+      }catch(e){
+        console.warn('Repairing inaccessible company folder for '+storedName+': '+String(e&&e.message||e));
+      }
+    }
+    const repairedFolder=getOrCreateSubFolder_(getOrCreateRootFolder_(),cleanFolderName_(storedName));
+    sheet.getRange(i+1,1,1,4).setValues([[companyId,storedName,repairedFolder.getId(),repairedFolder.getUrl()]]);
+    return{companyId:companyId,companyName:storedName,folderId:repairedFolder.getId(),folderLink:repairedFolder.getUrl()};
+  }
+  const folder=getOrCreateSubFolder_(getOrCreateRootFolder_(),cleanFolderName_(companyName)),companyId=Utilities.getUuid();
+  sheet.appendRow([companyId,companyName,folder.getId(),folder.getUrl(),new Date()]);
+  return{companyId:companyId,companyName:companyName,folderId:folder.getId(),folderLink:folder.getUrl()};
+}
 function seedDefaultLenders_(){const sheet=SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Lenders'),existing=getSheetObjects_('Lenders').map(function(row){return String(row.lenderName||'').toLowerCase();});['Journey Capital','Merchant Growth','iCapital Financing','Canacap Funding'].forEach(function(name){if(existing.indexOf(name.toLowerCase())===-1)sheet.appendRow([Utilities.getUuid(),name,'Merchant Cash Advance','','Active',new Date()]);});}
 function getOrCreateRootFolder_(){const folders=DriveApp.getFoldersByName(VFC_CONFIG.ROOT_FOLDER_NAME);return folders.hasNext()?folders.next():DriveApp.createFolder(VFC_CONFIG.ROOT_FOLDER_NAME);}
 function getOrCreateSubFolder_(parent,name){const cleanName=cleanFolderName_(name),folders=parent.getFoldersByName(cleanName);return folders.hasNext()?folders.next():parent.createFolder(cleanName);}
