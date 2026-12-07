@@ -615,7 +615,11 @@ function summarizeBatch_(items, companyName, detectedPeriod) {
         missing=rows.map(function(row,index){const value=String(row.missing_info||'').trim();return value?('Statement '+(index+1)+': '+value):'';}).filter(Boolean);
   return{
     combined_summary:String(companyName||'')+' | '+String(detectedPeriod||'')+' | '+rows.length+' statement(s) parsed deterministically.',
-    key_findings:'Printed deposits: 
+    key_findings:'Printed deposits CAD '+round2_(totalDeposits)+'; printed withdrawals CAD '+round2_(totalWithdrawals)+'; transactions captured: '+txCount+'; NSF count: '+nsfCount+'; statements with negative-balance evidence: '+negativeCount+'.',
+    risks:'',
+    missing_info:missing.join(' | ')
+  };
+}
 function vfcBankStatementJsonFormat_(){
   const nullableNumber={type:['number','null']},nullableInteger={type:['integer','null']},nullableBoolean={type:['boolean','null']};
   return{
