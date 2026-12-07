@@ -163,7 +163,7 @@ function vfcRbcParseFixedWidthTransactions_(text,summary){
         pendingDescription='';
         if(!currentDate||!description)continue;
         const direction=hasDebit?'DEBIT':'CREDIT',amount=Math.abs(hasDebit?debit:credit);
-        rows.push({date:currentDate,description:description,counterparty:description,direction:direction,amount:amount,sourceBalance:balance,sourceDirectionVerified:true,sourceTagged:false,sourceCreditProtected:direction==='CREDIT',sourceDirectionEvidence:direction==='CREDIT'?'RBC_FIXED_WIDTH_CREDIT_COLUMN':'RBC_FIXED_WIDTH_DEBIT_COLUMN',sourceRowIndex:i+1});
+        rows.push({date:currentDate,description:description,counterparty:description,direction:direction,amount:amount,sourceBalance:balance,sourceDirectionVerified:true,sourceTagged:true,sourceCreditProtected:direction==='CREDIT',sourceDirectionEvidence:direction==='CREDIT'?'RBC_FIXED_WIDTH_CREDIT_COLUMN':'RBC_FIXED_WIDTH_DEBIT_COLUMN',sourceRowIndex:i+1});
       }else if(descriptionPart&&!datePart&&!hasDebit&&!hasCredit){
         pendingDescription=[pendingDescription,descriptionPart].filter(Boolean).join(' ').replace(/\s+/g,' ').trim();
       }else if(descriptionPart&&dateMatch&&!hasDebit&&!hasCredit){
