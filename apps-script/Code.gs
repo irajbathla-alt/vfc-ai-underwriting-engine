@@ -606,12 +606,515 @@ function vfcPrintedMoney_(value){const raw=String(value||'').trim();if(!raw)retu
 function vfcPrintedIsoDate_(value){if(!value)return'';const direct=String(value).match(/^\d{4}-\d{2}-\d{2}$/);if(direct)return direct[0];const date=new Date(value);return isNaN(date.getTime())?'':Utilities.formatDate(date,Session.getScriptTimeZone(),'yyyy-MM-dd');}
 
 function summarizeBatch_(items, companyName, detectedPeriod) {
-  const combined = items.map(function(item){
-    return 'FILE: ' + item.fileName + '\nSUMMARY: ' + JSON.stringify(item.summary);
-  }).join('\n\n');
-  const prompt = 'You are the VFC AI Batch Bank Statement Summarizer. Return JSON only with combined_summary, key_findings, risks, missing_info. ' +
-    'Return every field as a readable string, not an array. Do not approve or decline and do not invent figures.\nCompany: ' + companyName + '\nDetected period: ' + detectedPeriod + '\nPDF summaries:\n' + combined;
-  return callOpenAIJson_(prompt);
+  const rows=(items||[]).map(function(item){return item&&item.summary?item.summary:{};}),
+        totalDeposits=rows.reduce(function(sum,row){return sum+Math.max(0,toNumber_(row.total_deposits));},0),
+        totalWithdrawals=rows.reduce(function(sum,row){return sum+Math.max(0,toNumber_(row.total_withdrawals));},0),
+        nsfCount=rows.reduce(function(sum,row){return sum+Math.max(0,toNumber_(row.nsf_count));},0),
+        negativeCount=rows.filter(function(row){return truthyFlag_(row.negative_balance_detected);}).length,
+        txCount=rows.reduce(function(sum,row){return sum+(Array.isArray(row.banking_transactions)?row.banking_transactions.length:0);},0),
+        missing=rows.map(function(row,index){const value=String(row.missing_info||'').trim();return value?('Statement '+(index+1)+': '+value):'';}).filter(Boolean);
+  return{
+    combined_summary:String(companyName||'')+' | '+String(detectedPeriod||'')+' | '+rows.length+' statement(s) parsed deterministically.',
+    key_findings:'Printed deposits: 
+function vfcBankStatementJsonFormat_(){
+  const nullableNumber={type:['number','null']},nullableInteger={type:['integer','null']},nullableBoolean={type:['boolean','null']};
+  return{
+    type:'json_schema',
+    name:'vfc_bank_statement_facts',
+    strict:true,
+    schema:{
+      type:'object',
+      additionalProperties:false,
+      properties:{
+        document_type:{type:'string',enum:['BANK_STATEMENT','NOT_BANK_STATEMENT']},
+        bank_name:{type:'string'},
+        account_holder:{type:'string'},
+        account_number:{type:'string'},
+        statement_start_date:{type:'string'},
+        statement_end_date:{type:'string'},
+        opening_balance:nullableNumber,
+        closing_balance:nullableNumber,
+        total_deposits:nullableNumber,
+        total_withdrawals:nullableNumber,
+        nsf_count:nullableInteger,
+        negative_balance_detected:nullableBoolean,
+        banking_transactions:{
+          type:'array',
+          items:{
+            type:'object',
+            additionalProperties:false,
+            properties:{
+              date:{type:'string'},
+              description:{type:'string'},
+              counterparty:{type:'string'},
+              direction:{type:'string',enum:['DEBIT','CREDIT']},
+              amount:{type:'number'},
+              source_column:{type:'string',enum:['DEBIT','CREDIT']},
+              source_row:{type:'string'}
+            },
+            required:['date','description','counterparty','direction','amount','source_column','source_row']
+          }
+        },
+        summary:{type:'string'},
+        risks:{type:'string'},
+        missing_info:{type:'string'}
+      },
+      required:['document_type','bank_name','account_holder','account_number','statement_start_date','statement_end_date','opening_balance','closing_balance','total_deposits','total_withdrawals','nsf_count','negative_balance_detected','banking_transactions','summary','risks','missing_info']
+    }
+  };
+}
+
+function vfcOpenAIJsonRequest_(apiKey,prompt,maxOutputTokens,statementSchema){
+  return{
+    url:'https://api.openai.com/v1/responses',
+    method:'post',
+    contentType:'application/json',
+    headers:{Authorization:'Bearer '+apiKey},
+    payload:JSON.stringify({
+      model:VFC_CONFIG.OPENAI_MODEL,
+      reasoning:{effort:VFC_CONFIG.OPENAI_REASONING_EFFORT||'none'},
+      max_output_tokens:Number(maxOutputTokens||VFC_CONFIG.BANK_JSON_MAX_OUTPUT_TOKENS||30000),
+      input:prompt,
+      text:{format:statementSchema?vfcBankStatementJsonFormat_():{type:'json_object'}}
+    }),
+    muteHttpExceptions:true
+  };
+}
+
+function vfcRetryableJsonError_(error){
+  return /non-JSON output|response text not found|response was incomplete|failed with status|temporar|timeout/i.test(String(error&&error.message||error));
+}
+
+function vfcFetchOpenAIJson_(request){
+  const params=Object.assign({},request),url=params.url;
+  delete params.url;
+  return UrlFetchApp.fetch(url,params);
+}
+
+function callOpenAIJsonBatch_(prompts){
+  if(!Array.isArray(prompts)||!prompts.length)return[];
+  const apiKey=PropertiesService.getScriptProperties().getProperty('OPENAI_API_KEY');
+  if(!apiKey)throw new Error('Missing OPENAI_API_KEY in Script Properties.');
+  const primaryTokens=Number(VFC_CONFIG.BANK_JSON_MAX_OUTPUT_TOKENS||30000),
+        retryTokens=Math.max(primaryTokens,Number(VFC_CONFIG.BANK_JSON_RETRY_MAX_OUTPUT_TOKENS||50000)),
+        requests=prompts.map(function(prompt){return vfcOpenAIJsonRequest_(apiKey,prompt,primaryTokens,true);}),
+        responses=UrlFetchApp.fetchAll(requests);
+
+  return responses.map(function(response,index){
+    const label='statement '+(index+1);
+    try{
+      return parseOpenAIJsonResponse_(response,label);
+    }catch(firstError){
+      if(!vfcRetryableJsonError_(firstError))throw firstError;
+      console.warn(label+' structured-output retry after: '+String(firstError&&firstError.message||firstError));
+      const retry=vfcFetchOpenAIJson_(vfcOpenAIJsonRequest_(apiKey,prompts[index],retryTokens,true));
+      return parseOpenAIJsonResponse_(retry,label+' retry');
+    }
+  });
+}
+
+function callOpenAIJson_(prompt){
+  const apiKey=PropertiesService.getScriptProperties().getProperty('OPENAI_API_KEY');
+  if(!apiKey)throw new Error('Missing OPENAI_API_KEY in Script Properties.');
+  const request=vfcOpenAIJsonRequest_(apiKey,prompt,12000,false),
+        response=vfcFetchOpenAIJson_(request);
+  return parseOpenAIJsonResponse_(response,'OpenAI');
+}
+
+function parseOpenAIJsonResponse_(response,label){
+  const name=label||'OpenAI';
+  const code=response&&response.getResponseCode?response.getResponseCode():200;
+  const raw=response&&response.getContentText?response.getContentText():String(response||'');
+  let body;
+
+  try{
+    body=JSON.parse(raw);
+  }catch(e){
+    console.error(name+' invalid API JSON (HTTP '+code+'): '+String(raw).slice(0,2000));
+    throw new Error(name+' returned invalid JSON (HTTP '+code+').');
+  }
+
+  if(body&&body.error){
+    const msg=body.error.message||body.error.code||JSON.stringify(body.error);
+    throw new Error(name+': '+msg);
+  }
+  if(code<200||code>=300){
+    console.error(name+' HTTP '+code+': '+String(raw).slice(0,2000));
+    throw new Error(name+' failed with HTTP '+code+'.');
+  }
+
+  const status=String(body&&body.status||'').toLowerCase();
+  if(status==='incomplete'){
+    const reason=body&&body.incomplete_details&&body.incomplete_details.reason?body.incomplete_details.reason:'unknown reason';
+    console.warn(name+' incomplete response: '+String(raw).slice(0,3000));
+    throw new Error(name+' response was incomplete ('+reason+').');
+  }
+  if(status&&status!=='completed'){
+    console.warn(name+' response status '+status+': '+String(raw).slice(0,3000));
+    throw new Error(name+' failed with status '+status+'.');
+  }
+
+  // Responses API may place usable text in output_text or in any output[].content[] item.
+  const candidates=[],refusals=[];
+  if(typeof body.output_text==='string'&&body.output_text.trim())candidates.push(body.output_text);
+
+  if(Array.isArray(body.output)){
+    body.output.forEach(function(item){
+      if(!item)return;
+      if(typeof item.text==='string'&&item.text.trim())candidates.push(item.text);
+      if(Array.isArray(item.content)){
+        item.content.forEach(function(part){
+          if(!part)return;
+          if(typeof part.text==='string'&&part.text.trim())candidates.push(part.text);
+          if(typeof part.output_text==='string'&&part.output_text.trim())candidates.push(part.output_text);
+          if(typeof part.refusal==='string'&&part.refusal.trim())refusals.push(part.refusal);
+        });
+      }
+    });
+  }
+
+  if(refusals.length&&!candidates.length){
+    throw new Error(name+' was refused: '+refusals.join(' ').slice(0,500));
+  }
+  if(!candidates.length){
+    console.error(name+' response text not found: '+String(raw).slice(0,3000));
+    throw new Error(name+' response text not found.');
+  }
+
+  for(let i=0;i<candidates.length;i++){
+    const parsed=parseJsonCandidate_(candidates[i]);
+    if(parsed!==null)return parsed;
+  }
+
+  console.error(name+' non-JSON model output: '+candidates.join('\n---\n').slice(0,4000));
+  throw new Error(name+' returned non-JSON output.');
+}
+
+function parseJsonCandidate_(value){
+  let text=String(value||'').trim();
+  if(!text)return null;
+
+  // Tolerate accidental markdown fences even though JSON mode requests raw JSON.
+  text=text.replace(/^\`\`\`(?:json)?\s*/i,'').replace(/\s*\`\`\`$/,'').trim();
+
+  try{return JSON.parse(text);}catch(e){}
+
+  // Tolerate a short explanatory prefix/suffix by extracting the outer JSON object/array.
+  const objStart=text.indexOf('{'),objEnd=text.lastIndexOf('}');
+  if(objStart>=0&&objEnd>objStart){
+    try{return JSON.parse(text.slice(objStart,objEnd+1));}catch(e){}
+  }
+
+  const arrStart=text.indexOf('['),arrEnd=text.lastIndexOf(']');
+  if(arrStart>=0&&arrEnd>arrStart){
+    try{return JSON.parse(text.slice(arrStart,arrEnd+1));}catch(e){}
+  }
+
+  return null;
+}
+function getLatestBatchSummary_(companyName,period){const rows=getSheetObjects_('Batch Summaries').filter(function(row){return sameText_(row.companyName,companyName)&&(!period||sameText_(row.detectedPeriod,period));});return rows.length?rows[rows.length-1]:null;}
+function getSheetObjects_(sheetName){const sheet=SpreadsheetApp.getActiveSpreadsheet().getSheetByName(sheetName);if(!sheet)return[];const values=sheet.getDataRange().getValues();if(values.length<2)return[];const headers=values[0].map(normalizeHeader_);return values.slice(1).filter(function(row){return row.some(function(cell){return String(cell).trim()!=='';});}).map(function(row){const obj={};headers.forEach(function(header,index){obj[header]=row[index];});return obj;});}
+function ensureSheetSchema_(sheetName,headers){const ss=SpreadsheetApp.getActiveSpreadsheet();let sheet=ss.getSheetByName(sheetName);if(!sheet)sheet=ss.insertSheet(sheetName);if(sheet.getLastRow()===0){sheet.appendRow(headers);return;}const current=sheet.getRange(1,1,1,Math.max(sheet.getLastColumn(),1)).getValues()[0].map(function(v){return String(v).trim();});headers.forEach(function(header){if(current.indexOf(header)===-1){current.push(header);sheet.getRange(1,current.length).setValue(header);}});}
+function appendRow_(sheetName,row){const sheet=SpreadsheetApp.getActiveSpreadsheet().getSheetByName(sheetName);if(!sheet)throw new Error('Missing sheet: '+sheetName+'.');sheet.appendRow(row.map(cleanCell_));}
+function appendRows_(sheetName,rows){if(!rows||!rows.length)return;const sheet=SpreadsheetApp.getActiveSpreadsheet().getSheetByName(sheetName);if(!sheet)throw new Error('Missing sheet: '+sheetName+'.');const clean=rows.map(function(row){return row.map(cleanCell_);});sheet.getRange(sheet.getLastRow()+1,1,clean.length,clean[0].length).setValues(clean);}
+function cleanCell_(value){if(value===null||value===undefined)return'';if(Object.prototype.toString.call(value)==='[object Date]')return value;if(Array.isArray(value))return value.map(cleanCell_).filter(Boolean).join('\n');if(typeof value==='object')return Object.keys(value).map(function(key){return key+': '+cleanCell_(value[key]);}).join('\n');return String(value);}
+function getOrCreateCompany_(companyName){
+  const sheet=SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Companies'),
+        values=sheet.getDataRange().getValues();
+  for(let i=1;i<values.length;i++){
+    if(!sameText_(values[i][1],companyName))continue;
+    const companyId=values[i][0]||Utilities.getUuid(),storedName=values[i][1]||companyName,storedFolderId=String(values[i][2]||'').trim();
+    if(storedFolderId){
+      try{
+        const existingFolder=DriveApp.getFolderById(storedFolderId);
+        existingFolder.getName(); // force an access check now, not later in BankRouter
+        return{companyId:companyId,companyName:storedName,folderId:existingFolder.getId(),folderLink:existingFolder.getUrl()};
+      }catch(e){
+        console.warn('Repairing inaccessible company folder for '+storedName+': '+String(e&&e.message||e));
+      }
+    }
+    const repairedFolder=getOrCreateSubFolder_(getOrCreateRootFolder_(),cleanFolderName_(storedName));
+    sheet.getRange(i+1,1,1,4).setValues([[companyId,storedName,repairedFolder.getId(),repairedFolder.getUrl()]]);
+    return{companyId:companyId,companyName:storedName,folderId:repairedFolder.getId(),folderLink:repairedFolder.getUrl()};
+  }
+  const folder=getOrCreateSubFolder_(getOrCreateRootFolder_(),cleanFolderName_(companyName)),companyId=Utilities.getUuid();
+  sheet.appendRow([companyId,companyName,folder.getId(),folder.getUrl(),new Date()]);
+  return{companyId:companyId,companyName:companyName,folderId:folder.getId(),folderLink:folder.getUrl()};
+}
+function seedDefaultLenders_(){const sheet=SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Lenders'),existing=getSheetObjects_('Lenders').map(function(row){return String(row.lenderName||'').toLowerCase();});['Journey Capital','Merchant Growth','iCapital Financing','Canacap Funding'].forEach(function(name){if(existing.indexOf(name.toLowerCase())===-1)sheet.appendRow([Utilities.getUuid(),name,'Merchant Cash Advance','','Active',new Date()]);});}
+function getOrCreateRootFolder_(){const folders=DriveApp.getFoldersByName(VFC_CONFIG.ROOT_FOLDER_NAME);return folders.hasNext()?folders.next():DriveApp.createFolder(VFC_CONFIG.ROOT_FOLDER_NAME);}
+function getOrCreateSubFolder_(parent,name){const cleanName=cleanFolderName_(name),folders=parent.getFoldersByName(cleanName);return folders.hasNext()?folders.next():parent.createFolder(cleanName);}
+function buildDetectedPeriod_(startDates,endDates){const all=(startDates||[]).concat(endDates||[]).filter(Boolean).sort(function(a,b){return a.getTime()-b.getTime();});if(!all.length)return{label:'Period Not Detected',earliest:'',latest:''};return{label:formatMonthYear_(all[0])+' to '+formatMonthYear_(all[all.length-1]),earliest:formatDate_(all[0]),latest:formatDate_(all[all.length-1])};}
+function estimateMonthsCovered_(starts,ends,fallback){if(starts.length&&ends.length){const earliest=new Date(Math.min.apply(null,starts.map(function(d){return d.getTime();}))),latest=new Date(Math.max.apply(null,ends.map(function(d){return d.getTime();}))),days=Math.max(1,(latest-earliest)/(1000*60*60*24)+1);return Math.max(1,Math.round(days/30.4375));}return Math.max(1,fallback||1);}
+function parseDateSafe_(value){if(!value)return null;const date=new Date(value);return isNaN(date.getTime())?null:date;}
+function formatMonthYear_(date){return Utilities.formatDate(date,Session.getScriptTimeZone(),'MMM yyyy');}
+function formatDate_(date){return Utilities.formatDate(date,Session.getScriptTimeZone(),'yyyy-MM-dd');}
+function cleanFolderName_(name){return String(name||'Unknown').replace(/[\\/:*?"<>|]/g,'-').trim();}
+function normalizeHeader_(header){return String(header||'').trim().replace(/[^a-zA-Z0-9]+(.)/g,function(_,chr){return chr.toUpperCase();}).replace(/^[A-Z]/,function(c){return c.toLowerCase();});}
+function normalizeKey_(company,period){return String(company||'').trim().toLowerCase()+'|'+String(period||'').trim().toLowerCase();}
+function sameText_(a,b){return String(a||'').trim().toLowerCase()===String(b||'').trim().toLowerCase();}
+function unique_(items){const seen={};return items.filter(function(item){const key=String(item).trim().toLowerCase();if(!key||seen[key])return false;seen[key]=true;return true;});}
+function normalizeDecision_(value){const text=String(value||'').trim().toLowerCase();if(text.indexOf('approv')>=0)return'Approved';if(text.indexOf('declin')>=0)return'Declined';if(text.indexOf('condition')>=0)return'Conditional';return value||'';}
+function toNumber_(value){if(typeof value==='number')return isFinite(value)?value:0;const cleaned=String(value||'').replace(/[^0-9.\-]/g,''),number=parseFloat(cleaned);return isFinite(number)?number:0;}
+function truthyFlag_(value){return /yes|true|detected|negative|1/i.test(String(value||''));}
+function hasMeaningfulMca_(value){const text=String(cleanCell_(value)||'').trim();return!!text&&!/^(no|none|not detected|false|0)$/i.test(text);}
+function clamp_(value,min,max){return Math.max(min,Math.min(max,value));}
+function round2_(value){return Math.round((Number(value)||0)*100)/100;}
+function median_(values){if(!values.length)return'';const middle=Math.floor(values.length/2);return values.length%2?values[middle]:Math.round((values[middle-1]+values[middle])/2*100)/100;}
+function numericSimilarity_(a,b,floorScale){a=toNumber_(a);b=toNumber_(b);const scale=Math.max(Math.abs(a),Math.abs(b),floorScale||1);return clamp_(1-Math.abs(a-b)/scale,0,1);}+round2_(totalDeposits)+
+      '; printed withdrawals: 
+function vfcBankStatementJsonFormat_(){
+  const nullableNumber={type:['number','null']},nullableInteger={type:['integer','null']},nullableBoolean={type:['boolean','null']};
+  return{
+    type:'json_schema',
+    name:'vfc_bank_statement_facts',
+    strict:true,
+    schema:{
+      type:'object',
+      additionalProperties:false,
+      properties:{
+        document_type:{type:'string',enum:['BANK_STATEMENT','NOT_BANK_STATEMENT']},
+        bank_name:{type:'string'},
+        account_holder:{type:'string'},
+        account_number:{type:'string'},
+        statement_start_date:{type:'string'},
+        statement_end_date:{type:'string'},
+        opening_balance:nullableNumber,
+        closing_balance:nullableNumber,
+        total_deposits:nullableNumber,
+        total_withdrawals:nullableNumber,
+        nsf_count:nullableInteger,
+        negative_balance_detected:nullableBoolean,
+        banking_transactions:{
+          type:'array',
+          items:{
+            type:'object',
+            additionalProperties:false,
+            properties:{
+              date:{type:'string'},
+              description:{type:'string'},
+              counterparty:{type:'string'},
+              direction:{type:'string',enum:['DEBIT','CREDIT']},
+              amount:{type:'number'},
+              source_column:{type:'string',enum:['DEBIT','CREDIT']},
+              source_row:{type:'string'}
+            },
+            required:['date','description','counterparty','direction','amount','source_column','source_row']
+          }
+        },
+        summary:{type:'string'},
+        risks:{type:'string'},
+        missing_info:{type:'string'}
+      },
+      required:['document_type','bank_name','account_holder','account_number','statement_start_date','statement_end_date','opening_balance','closing_balance','total_deposits','total_withdrawals','nsf_count','negative_balance_detected','banking_transactions','summary','risks','missing_info']
+    }
+  };
+}
+
+function vfcOpenAIJsonRequest_(apiKey,prompt,maxOutputTokens,statementSchema){
+  return{
+    url:'https://api.openai.com/v1/responses',
+    method:'post',
+    contentType:'application/json',
+    headers:{Authorization:'Bearer '+apiKey},
+    payload:JSON.stringify({
+      model:VFC_CONFIG.OPENAI_MODEL,
+      reasoning:{effort:VFC_CONFIG.OPENAI_REASONING_EFFORT||'none'},
+      max_output_tokens:Number(maxOutputTokens||VFC_CONFIG.BANK_JSON_MAX_OUTPUT_TOKENS||30000),
+      input:prompt,
+      text:{format:statementSchema?vfcBankStatementJsonFormat_():{type:'json_object'}}
+    }),
+    muteHttpExceptions:true
+  };
+}
+
+function vfcRetryableJsonError_(error){
+  return /non-JSON output|response text not found|response was incomplete|failed with status|temporar|timeout/i.test(String(error&&error.message||error));
+}
+
+function vfcFetchOpenAIJson_(request){
+  const params=Object.assign({},request),url=params.url;
+  delete params.url;
+  return UrlFetchApp.fetch(url,params);
+}
+
+function callOpenAIJsonBatch_(prompts){
+  if(!Array.isArray(prompts)||!prompts.length)return[];
+  const apiKey=PropertiesService.getScriptProperties().getProperty('OPENAI_API_KEY');
+  if(!apiKey)throw new Error('Missing OPENAI_API_KEY in Script Properties.');
+  const primaryTokens=Number(VFC_CONFIG.BANK_JSON_MAX_OUTPUT_TOKENS||30000),
+        retryTokens=Math.max(primaryTokens,Number(VFC_CONFIG.BANK_JSON_RETRY_MAX_OUTPUT_TOKENS||50000)),
+        requests=prompts.map(function(prompt){return vfcOpenAIJsonRequest_(apiKey,prompt,primaryTokens,true);}),
+        responses=UrlFetchApp.fetchAll(requests);
+
+  return responses.map(function(response,index){
+    const label='statement '+(index+1);
+    try{
+      return parseOpenAIJsonResponse_(response,label);
+    }catch(firstError){
+      if(!vfcRetryableJsonError_(firstError))throw firstError;
+      console.warn(label+' structured-output retry after: '+String(firstError&&firstError.message||firstError));
+      const retry=vfcFetchOpenAIJson_(vfcOpenAIJsonRequest_(apiKey,prompts[index],retryTokens,true));
+      return parseOpenAIJsonResponse_(retry,label+' retry');
+    }
+  });
+}
+
+function callOpenAIJson_(prompt){
+  const apiKey=PropertiesService.getScriptProperties().getProperty('OPENAI_API_KEY');
+  if(!apiKey)throw new Error('Missing OPENAI_API_KEY in Script Properties.');
+  const request=vfcOpenAIJsonRequest_(apiKey,prompt,12000,false),
+        response=vfcFetchOpenAIJson_(request);
+  return parseOpenAIJsonResponse_(response,'OpenAI');
+}
+
+function parseOpenAIJsonResponse_(response,label){
+  const name=label||'OpenAI';
+  const code=response&&response.getResponseCode?response.getResponseCode():200;
+  const raw=response&&response.getContentText?response.getContentText():String(response||'');
+  let body;
+
+  try{
+    body=JSON.parse(raw);
+  }catch(e){
+    console.error(name+' invalid API JSON (HTTP '+code+'): '+String(raw).slice(0,2000));
+    throw new Error(name+' returned invalid JSON (HTTP '+code+').');
+  }
+
+  if(body&&body.error){
+    const msg=body.error.message||body.error.code||JSON.stringify(body.error);
+    throw new Error(name+': '+msg);
+  }
+  if(code<200||code>=300){
+    console.error(name+' HTTP '+code+': '+String(raw).slice(0,2000));
+    throw new Error(name+' failed with HTTP '+code+'.');
+  }
+
+  const status=String(body&&body.status||'').toLowerCase();
+  if(status==='incomplete'){
+    const reason=body&&body.incomplete_details&&body.incomplete_details.reason?body.incomplete_details.reason:'unknown reason';
+    console.warn(name+' incomplete response: '+String(raw).slice(0,3000));
+    throw new Error(name+' response was incomplete ('+reason+').');
+  }
+  if(status&&status!=='completed'){
+    console.warn(name+' response status '+status+': '+String(raw).slice(0,3000));
+    throw new Error(name+' failed with status '+status+'.');
+  }
+
+  // Responses API may place usable text in output_text or in any output[].content[] item.
+  const candidates=[],refusals=[];
+  if(typeof body.output_text==='string'&&body.output_text.trim())candidates.push(body.output_text);
+
+  if(Array.isArray(body.output)){
+    body.output.forEach(function(item){
+      if(!item)return;
+      if(typeof item.text==='string'&&item.text.trim())candidates.push(item.text);
+      if(Array.isArray(item.content)){
+        item.content.forEach(function(part){
+          if(!part)return;
+          if(typeof part.text==='string'&&part.text.trim())candidates.push(part.text);
+          if(typeof part.output_text==='string'&&part.output_text.trim())candidates.push(part.output_text);
+          if(typeof part.refusal==='string'&&part.refusal.trim())refusals.push(part.refusal);
+        });
+      }
+    });
+  }
+
+  if(refusals.length&&!candidates.length){
+    throw new Error(name+' was refused: '+refusals.join(' ').slice(0,500));
+  }
+  if(!candidates.length){
+    console.error(name+' response text not found: '+String(raw).slice(0,3000));
+    throw new Error(name+' response text not found.');
+  }
+
+  for(let i=0;i<candidates.length;i++){
+    const parsed=parseJsonCandidate_(candidates[i]);
+    if(parsed!==null)return parsed;
+  }
+
+  console.error(name+' non-JSON model output: '+candidates.join('\n---\n').slice(0,4000));
+  throw new Error(name+' returned non-JSON output.');
+}
+
+function parseJsonCandidate_(value){
+  let text=String(value||'').trim();
+  if(!text)return null;
+
+  // Tolerate accidental markdown fences even though JSON mode requests raw JSON.
+  text=text.replace(/^\`\`\`(?:json)?\s*/i,'').replace(/\s*\`\`\`$/,'').trim();
+
+  try{return JSON.parse(text);}catch(e){}
+
+  // Tolerate a short explanatory prefix/suffix by extracting the outer JSON object/array.
+  const objStart=text.indexOf('{'),objEnd=text.lastIndexOf('}');
+  if(objStart>=0&&objEnd>objStart){
+    try{return JSON.parse(text.slice(objStart,objEnd+1));}catch(e){}
+  }
+
+  const arrStart=text.indexOf('['),arrEnd=text.lastIndexOf(']');
+  if(arrStart>=0&&arrEnd>arrStart){
+    try{return JSON.parse(text.slice(arrStart,arrEnd+1));}catch(e){}
+  }
+
+  return null;
+}
+function getLatestBatchSummary_(companyName,period){const rows=getSheetObjects_('Batch Summaries').filter(function(row){return sameText_(row.companyName,companyName)&&(!period||sameText_(row.detectedPeriod,period));});return rows.length?rows[rows.length-1]:null;}
+function getSheetObjects_(sheetName){const sheet=SpreadsheetApp.getActiveSpreadsheet().getSheetByName(sheetName);if(!sheet)return[];const values=sheet.getDataRange().getValues();if(values.length<2)return[];const headers=values[0].map(normalizeHeader_);return values.slice(1).filter(function(row){return row.some(function(cell){return String(cell).trim()!=='';});}).map(function(row){const obj={};headers.forEach(function(header,index){obj[header]=row[index];});return obj;});}
+function ensureSheetSchema_(sheetName,headers){const ss=SpreadsheetApp.getActiveSpreadsheet();let sheet=ss.getSheetByName(sheetName);if(!sheet)sheet=ss.insertSheet(sheetName);if(sheet.getLastRow()===0){sheet.appendRow(headers);return;}const current=sheet.getRange(1,1,1,Math.max(sheet.getLastColumn(),1)).getValues()[0].map(function(v){return String(v).trim();});headers.forEach(function(header){if(current.indexOf(header)===-1){current.push(header);sheet.getRange(1,current.length).setValue(header);}});}
+function appendRow_(sheetName,row){const sheet=SpreadsheetApp.getActiveSpreadsheet().getSheetByName(sheetName);if(!sheet)throw new Error('Missing sheet: '+sheetName+'.');sheet.appendRow(row.map(cleanCell_));}
+function appendRows_(sheetName,rows){if(!rows||!rows.length)return;const sheet=SpreadsheetApp.getActiveSpreadsheet().getSheetByName(sheetName);if(!sheet)throw new Error('Missing sheet: '+sheetName+'.');const clean=rows.map(function(row){return row.map(cleanCell_);});sheet.getRange(sheet.getLastRow()+1,1,clean.length,clean[0].length).setValues(clean);}
+function cleanCell_(value){if(value===null||value===undefined)return'';if(Object.prototype.toString.call(value)==='[object Date]')return value;if(Array.isArray(value))return value.map(cleanCell_).filter(Boolean).join('\n');if(typeof value==='object')return Object.keys(value).map(function(key){return key+': '+cleanCell_(value[key]);}).join('\n');return String(value);}
+function getOrCreateCompany_(companyName){
+  const sheet=SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Companies'),
+        values=sheet.getDataRange().getValues();
+  for(let i=1;i<values.length;i++){
+    if(!sameText_(values[i][1],companyName))continue;
+    const companyId=values[i][0]||Utilities.getUuid(),storedName=values[i][1]||companyName,storedFolderId=String(values[i][2]||'').trim();
+    if(storedFolderId){
+      try{
+        const existingFolder=DriveApp.getFolderById(storedFolderId);
+        existingFolder.getName(); // force an access check now, not later in BankRouter
+        return{companyId:companyId,companyName:storedName,folderId:existingFolder.getId(),folderLink:existingFolder.getUrl()};
+      }catch(e){
+        console.warn('Repairing inaccessible company folder for '+storedName+': '+String(e&&e.message||e));
+      }
+    }
+    const repairedFolder=getOrCreateSubFolder_(getOrCreateRootFolder_(),cleanFolderName_(storedName));
+    sheet.getRange(i+1,1,1,4).setValues([[companyId,storedName,repairedFolder.getId(),repairedFolder.getUrl()]]);
+    return{companyId:companyId,companyName:storedName,folderId:repairedFolder.getId(),folderLink:repairedFolder.getUrl()};
+  }
+  const folder=getOrCreateSubFolder_(getOrCreateRootFolder_(),cleanFolderName_(companyName)),companyId=Utilities.getUuid();
+  sheet.appendRow([companyId,companyName,folder.getId(),folder.getUrl(),new Date()]);
+  return{companyId:companyId,companyName:companyName,folderId:folder.getId(),folderLink:folder.getUrl()};
+}
+function seedDefaultLenders_(){const sheet=SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Lenders'),existing=getSheetObjects_('Lenders').map(function(row){return String(row.lenderName||'').toLowerCase();});['Journey Capital','Merchant Growth','iCapital Financing','Canacap Funding'].forEach(function(name){if(existing.indexOf(name.toLowerCase())===-1)sheet.appendRow([Utilities.getUuid(),name,'Merchant Cash Advance','','Active',new Date()]);});}
+function getOrCreateRootFolder_(){const folders=DriveApp.getFoldersByName(VFC_CONFIG.ROOT_FOLDER_NAME);return folders.hasNext()?folders.next():DriveApp.createFolder(VFC_CONFIG.ROOT_FOLDER_NAME);}
+function getOrCreateSubFolder_(parent,name){const cleanName=cleanFolderName_(name),folders=parent.getFoldersByName(cleanName);return folders.hasNext()?folders.next():parent.createFolder(cleanName);}
+function buildDetectedPeriod_(startDates,endDates){const all=(startDates||[]).concat(endDates||[]).filter(Boolean).sort(function(a,b){return a.getTime()-b.getTime();});if(!all.length)return{label:'Period Not Detected',earliest:'',latest:''};return{label:formatMonthYear_(all[0])+' to '+formatMonthYear_(all[all.length-1]),earliest:formatDate_(all[0]),latest:formatDate_(all[all.length-1])};}
+function estimateMonthsCovered_(starts,ends,fallback){if(starts.length&&ends.length){const earliest=new Date(Math.min.apply(null,starts.map(function(d){return d.getTime();}))),latest=new Date(Math.max.apply(null,ends.map(function(d){return d.getTime();}))),days=Math.max(1,(latest-earliest)/(1000*60*60*24)+1);return Math.max(1,Math.round(days/30.4375));}return Math.max(1,fallback||1);}
+function parseDateSafe_(value){if(!value)return null;const date=new Date(value);return isNaN(date.getTime())?null:date;}
+function formatMonthYear_(date){return Utilities.formatDate(date,Session.getScriptTimeZone(),'MMM yyyy');}
+function formatDate_(date){return Utilities.formatDate(date,Session.getScriptTimeZone(),'yyyy-MM-dd');}
+function cleanFolderName_(name){return String(name||'Unknown').replace(/[\\/:*?"<>|]/g,'-').trim();}
+function normalizeHeader_(header){return String(header||'').trim().replace(/[^a-zA-Z0-9]+(.)/g,function(_,chr){return chr.toUpperCase();}).replace(/^[A-Z]/,function(c){return c.toLowerCase();});}
+function normalizeKey_(company,period){return String(company||'').trim().toLowerCase()+'|'+String(period||'').trim().toLowerCase();}
+function sameText_(a,b){return String(a||'').trim().toLowerCase()===String(b||'').trim().toLowerCase();}
+function unique_(items){const seen={};return items.filter(function(item){const key=String(item).trim().toLowerCase();if(!key||seen[key])return false;seen[key]=true;return true;});}
+function normalizeDecision_(value){const text=String(value||'').trim().toLowerCase();if(text.indexOf('approv')>=0)return'Approved';if(text.indexOf('declin')>=0)return'Declined';if(text.indexOf('condition')>=0)return'Conditional';return value||'';}
+function toNumber_(value){if(typeof value==='number')return isFinite(value)?value:0;const cleaned=String(value||'').replace(/[^0-9.\-]/g,''),number=parseFloat(cleaned);return isFinite(number)?number:0;}
+function truthyFlag_(value){return /yes|true|detected|negative|1/i.test(String(value||''));}
+function hasMeaningfulMca_(value){const text=String(cleanCell_(value)||'').trim();return!!text&&!/^(no|none|not detected|false|0)$/i.test(text);}
+function clamp_(value,min,max){return Math.max(min,Math.min(max,value));}
+function round2_(value){return Math.round((Number(value)||0)*100)/100;}
+function median_(values){if(!values.length)return'';const middle=Math.floor(values.length/2);return values.length%2?values[middle]:Math.round((values[middle-1]+values[middle])/2*100)/100;}
+function numericSimilarity_(a,b,floorScale){a=toNumber_(a);b=toNumber_(b);const scale=Math.max(Math.abs(a),Math.abs(b),floorScale||1);return clamp_(1-Math.abs(a-b)/scale,0,1);}+round2_(totalWithdrawals)+
+      '; transactions captured: '+txCount+
+      '; NSF count: '+nsfCount+
+      '; statements with negative-balance evidence: '+negativeCount+'.',
+    risks:'',
+    missing_info:missing.join(' | ')
+  };
 }
 function vfcBankStatementJsonFormat_(){
   const nullableNumber={type:['number','null']},nullableInteger={type:['integer','null']},nullableBoolean={type:['boolean','null']};
