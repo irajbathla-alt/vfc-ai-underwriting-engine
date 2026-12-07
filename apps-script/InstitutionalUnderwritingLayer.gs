@@ -14,8 +14,9 @@ const VFC_SIMPLE_CONFIG = {
  * uploaded statements -> validated banking features -> closest historical
  * training outcomes -> maximum recommended loan.
  *
- * There is no OpenAI amount adjustment, pattern model, regression floor,
- * term-based sizing, shadow calculation, or accuracy-layer adjustment.
+ * Production uses validated banking, closest historical outcomes, and a
+ * supervised lender-learning overlay trained from recorded approvals/declines.
+ * OpenAI does not train the model or change Our Max.
  */
 function generateInstitutionalAssessmentSafe(companyOrRequest, requestedPeriod) {
   const request = normalizeAssessmentRequest_(companyOrRequest, requestedPeriod);
@@ -573,7 +574,7 @@ function simplePeriodMatches_(left, right) {
 function getProductionModelStatus() {
   return {
     modelVersion: VFC_SIMPLE_CONFIG.MODEL_VERSION,
-    activeLayers: 1,
+    activeLayers: 2,
     amountSource: 'Historical Training Data plus validated current banking checks',
     openAIChangesAmount: false,
     patternLearningActive: typeof vfcMlPredict_ === 'function',
